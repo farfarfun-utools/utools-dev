@@ -1,14 +1,13 @@
 #!/bin/sh
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 ROOT_DIR=$(dirname -- "$SCRIPT_DIR")
 cd "$ROOT_DIR"
 
 command -v node >/dev/null 2>&1 || { echo "error: Node.js is required" >&2; exit 1; }
 command -v git >/dev/null 2>&1 || { echo "error: git is required" >&2; exit 1; }
 
-BUILT_REVS_FILE="$ROOT_DIR/.cache/built-revs.json"
 RUN_START_TS=$(date +%s)
 
 usage() {
@@ -18,18 +17,16 @@ Usage: sh scripts/build.sh [options] [plugin...]
 Pull latest workspace & plugin repositories (auto-cloning any missing ones)
 and run unified build.sh for all plugins or specified plugin(s).
 
-Targets (default / "all": all 14 plugins under plugins/*):
-  <name>           Case-insensitive match by alias (otp, chat, color, data, doc, json,
-                   link, meme, time, calc, calendar, image, qr, video), short name (funotp),
+Targets (default / "all": every plugin in repos.json):
+  <name>           Case-insensitive match by alias (see --list), short name (funotp),
                    repo name (utools-funotp), or path (plugins/utools-funotp).
                    Supports space- or comma-separated lists (e.g. otp,link).
                    When specific plugin(s) are given, only those plugin repos
                    are synced/checked/built (fast single-plugin workflow).
 
 Options:
-  --changed        Only build plugins whose HEAD commit differs from the last
-                   successful build (tracked in .cache/built-revs.json), whose
-                   working tree is dirty, or whose dist output is missing
+  --changed        Skip only clean plugins whose commit and output digest
+                   match a successful build in .cache/built-revs.json
   --fast           Fast build-machine mode: sets SKIP_CHECKS=1 for plugin builds
                    (skips lint/typecheck/unit tests while still verifying syntax,
                    versions, and built dist artifacts)
@@ -47,7 +44,7 @@ Options:
   -h, --help       Show this help message
 
 Examples:
-  sh scripts/build.sh                    # Sync all repos & build all 14 plugins
+  sh scripts/build.sh                    # Sync all repos & build all plugins
   sh scripts/build.sh --fast --changed   # Fast incremental build on build machine
   sh scripts/build.sh otp                # Sync & build only utools-funotp
   sh scripts/build.sh funchat fundoc     # Sync & build only FunChat & FunDoc
@@ -210,24 +207,13 @@ done
 RESOLVED_INFO=$(node -e '
 const fs = require("node:fs");
 const path = require("node:path");
-const { execFileSync } = require("node:child_process");
+const distState = require("./scripts/build-cache.cjs");
 
 const root = process.argv[1];
 const rawTargets = process.argv[2]
   .split(/[\n,]+/)
   .map((s) => s.trim())
   .filter(Boolean);
-const revsFile = process.argv[3];
-
-let builtRevs = {};
-if (fs.existsSync(revsFile)) {
-  try {
-    builtRevs = JSON.parse(fs.readFileSync(revsFile, "utf8"));
-  } catch {
-    builtRevs = {};
-  }
-}
-
 const manifest = JSON.parse(fs.readFileSync(path.join(root, "repos.json"), "utf8"));
 const plugins = manifest.repos.filter((repo) => repo.category === "plugin");
 
@@ -266,27 +252,9 @@ for (const repo of selected) {
   const alias = shortName.replace(/^fun/, "");
   const hasGit = fs.existsSync(path.join(dir, ".git"));
   const repoState = hasGit ? "ready" : "not-cloned";
-  const hasDist = fs.existsSync(path.join(dir, "utools/dist/index.html")) &&
-    (!fs.existsSync(path.join(dir, "vite.preload.config.ts")) || fs.existsSync(path.join(dir, "utools/search-core.cjs")));
-
-  let distState = "missing";
-  if (hasDist) {
-    distState = "built";
-    if (hasGit && builtRevs[repo.path]) {
-      try {
-        const head = execFileSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-        const dirty = execFileSync("git", ["-C", dir, "status", "--porcelain"], { encoding: "utf8" }).trim();
-        if (head !== builtRevs[repo.path] || dirty) {
-          distState = "stale";
-        }
-      } catch {
-        // ignore git inspection errors for listing
-      }
-    }
-  }
-  console.log(`${repo.path}\t${repo.name}\t${shortName}\t${alias}\t${repoState}\t${distState}`);
+  console.log(`${repo.path}\t${shortName}\t${alias}\t${repoState}\t${distState(repo.path)}`);
 }
-' "$ROOT_DIR" "$TARGETS" "$BUILT_REVS_FILE")
+' "$ROOT_DIR" "$TARGETS")
 
 SCOPED=$(printf "%s\n" "$RESOLVED_INFO" | head -n 1 | sed 's/^SCOPED=//')
 RESOLVED_LIST=$(printf "%s\n" "$RESOLVED_INFO" | tail -n +2)
@@ -298,7 +266,7 @@ if [ "$LIST_ONLY" = 1 ]; then
   fi
   printf "%-10s %-14s %-28s %-12s %s\n" "ALIAS" "SHORT" "PATH" "REPO" "DIST"
   printf "%-10s %-14s %-28s %-12s %s\n" "----------" "--------------" "----------------------------" "------------" "-------"
-  printf "%s\n" "$RESOLVED_LIST" | while IFS='	' read -r repo_path repo_name short_name alias_name repo_state dist_state; do
+  printf "%s\n" "$RESOLVED_LIST" | while IFS='	' read -r repo_path short_name alias_name repo_state dist_state; do
     printf "%-10s %-14s %-28s %-12s %s\n" "$alias_name" "$short_name" "$repo_path" "$repo_state" "$dist_state"
   done
   exit 0
@@ -384,74 +352,23 @@ if [ -z "$RESOLVED_LIST" ]; then
   exit 1
 fi
 
-# Determine which plugins actually need building (handles --changed accurately via .cache/built-revs.json)
+# A clone or pull invalidates the status captured before sync.
 SKIPPED=0
-if [ "$CHANGED_ONLY" = 1 ] && [ "$DRY_RUN" = 0 ]; then
+if [ "$CHANGED_ONLY" = 1 ] && { [ "$DRY_RUN" = 0 ] || [ "$AUTO_SYNC" = 0 ]; }; then
   SKIPPED=$(node -e '
 const fs = require("node:fs");
-const path = require("node:path");
-const { execFileSync } = require("node:child_process");
-
-const root = process.argv[1];
-const targetsFile = process.argv[2];
-const changedFile = process.argv[3];
-const revsFile = process.argv[4];
-const outFile = process.argv[5];
-
-let builtRevs = {};
-if (fs.existsSync(revsFile)) {
-  try {
-    builtRevs = JSON.parse(fs.readFileSync(revsFile, "utf8"));
-  } catch {
-    builtRevs = {};
-  }
-}
-
-const syncChanged = new Set(
-  fs.existsSync(changedFile)
-    ? fs.readFileSync(changedFile, "utf8").split("\n").map((s) => s.trim()).filter(Boolean)
-    : []
-);
-
+const [targetsFile, changedFile, outFile] = process.argv.slice(1);
+const updated = new Set(fs.readFileSync(changedFile, "utf8").split("\n"));
 const lines = fs.readFileSync(targetsFile, "utf8").split("\n").filter(Boolean);
-const toBuild = [];
-let skipped = 0;
-
-for (const line of lines) {
-  const repoPath = line.split("\t")[0];
-  const dir = path.join(root, repoPath);
-  const hasDist = fs.existsSync(path.join(dir, "utools/dist/index.html")) &&
-    (!fs.existsSync(path.join(dir, "vite.preload.config.ts")) || fs.existsSync(path.join(dir, "utools/search-core.cjs")));
-
-  let reason = "";
-  if (syncChanged.has(repoPath)) {
-    reason = "updated";
-  } else if (!hasDist) {
-    reason = "dist missing";
-  } else if (fs.existsSync(path.join(dir, ".git"))) {
-    const head = execFileSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-    const dirty = execFileSync("git", ["-C", dir, "status", "--porcelain"], { encoding: "utf8" }).trim();
-    if (dirty) {
-      reason = "working tree dirty";
-    } else if (builtRevs[repoPath] && builtRevs[repoPath] !== head) {
-      reason = "new commit since last build";
-    } else if (!builtRevs[repoPath]) {
-      // Built outside build.sh before tracking started; keep fast skip when clean & dist present
-      reason = "";
-    }
-  }
-
-  if (reason) {
-    toBuild.push(line);
-  } else {
-    console.error(`[skip] ${repoPath} (up-to-date and dist already built)`);
-    skipped += 1;
-  }
-}
-
-fs.writeFileSync(outFile, toBuild.join("\n") + (toBuild.length ? "\n" : ""));
-console.log(skipped);
-' "$ROOT_DIR" "$TMP_TARGETS" "$TMP_CHANGED" "$BUILT_REVS_FILE" "$TMP_TO_BUILD")
+const toBuild = lines.filter(line => {
+  const [repoPath, , , , distState] = line.split("\t");
+  if (distState !== "built" || updated.has(repoPath)) return true;
+  console.error(`[skip] ${repoPath} (up-to-date and dist already built)`);
+  return false;
+});
+fs.writeFileSync(outFile, toBuild.map(line => line + "\n").join(""));
+console.log(lines.length - toBuild.length);
+' "$TMP_TARGETS" "$TMP_CHANGED" "$TMP_TO_BUILD")
 else
   cp "$TMP_TARGETS" "$TMP_TO_BUILD"
 fi
@@ -536,12 +453,18 @@ if [ "${SKIP_CHECKS:-0}" = "1" ]; then
   BUILD_CMD="SKIP_CHECKS=1 sh build.sh"
 fi
 
+clean_build_head() {
+  [ -e "$1/.git" ] || return 0
+  build_status=$(git -C "$1" status --porcelain) || return 0
+  [ -n "$build_status" ] || git -C "$1" rev-parse HEAD
+}
+
 TOTAL=0
 PASSED=0
 FAILED=0
 FAILED_LIST=""
 
-while IFS='	' read -r repo_path repo_name short_name alias_name repo_state dist_state; do
+while IFS='	' read -r repo_path _; do
   [ -n "$repo_path" ] || continue
   TOTAL=$((TOTAL + 1))
 
@@ -569,6 +492,9 @@ while IFS='	' read -r repo_path repo_name short_name alias_name repo_state dist_
   echo ""
   echo "=== [build $TOTAL] $repo_path ==="
   START_TS=$(date +%s)
+  # Dirty, failed or interrupted builds can replace a previously verified dist.
+  before_build=$(clean_build_head "$repo_path")
+  node "$SCRIPT_DIR/build-cache.cjs" "$repo_path" ""
   if (cd "$ROOT_DIR/$repo_path" && sh build.sh); then
     END_TS=$(date +%s)
     ELAPSED=$((END_TS - START_TS))
@@ -576,27 +502,9 @@ while IFS='	' read -r repo_path repo_name short_name alias_name repo_state dist_
     PASSED=$((PASSED + 1))
     printf "%s\t%s\t%s\n" "$repo_path" "${ELAPSED}s" "$ROOT_DIR/$repo_path/utools/plugin.json" >> "$TMP_BUILT"
 
-    # Record last successfully built commit SHA for accurate --changed tracking
-    node -e '
-const fs = require("node:fs");
-const path = require("node:path");
-const { execFileSync } = require("node:child_process");
-const root = process.argv[1];
-const repoPath = process.argv[2];
-const revsFile = process.argv[3];
-const dir = path.join(root, repoPath);
-if (!fs.existsSync(path.join(dir, ".git"))) process.exit(0);
-const dirty = execFileSync("git", ["-C", dir, "status", "--porcelain"], { encoding: "utf8" }).trim();
-if (dirty) process.exit(0);
-const head = execFileSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
-let data = {};
-if (fs.existsSync(revsFile)) {
-  try { data = JSON.parse(fs.readFileSync(revsFile, "utf8")); } catch { data = {}; }
-}
-data[repoPath] = head;
-fs.mkdirSync(path.dirname(revsFile), { recursive: true });
-fs.writeFileSync(revsFile, JSON.stringify(data, null, 2) + "\n");
-' "$ROOT_DIR" "$repo_path" "$BUILT_REVS_FILE"
+    if [ -n "$before_build" ] && [ "$before_build" = "$(clean_build_head "$repo_path")" ]; then
+      node "$SCRIPT_DIR/build-cache.cjs" "$repo_path" "$before_build"
+    fi
   else
     STATUS=$?
     END_TS=$(date +%s)
