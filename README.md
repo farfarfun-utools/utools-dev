@@ -2,13 +2,13 @@
 
 [farfarfun-utools](https://github.com/farfarfun-utools) 组织的本地聚合开发工作区。
 
-本仓库通过 [repos.json](repos.json) 和 [scripts/ws.mjs](scripts/ws.mjs) 管理组织下的 18 个独立子仓库（插件、移动端、索引、截图工具链与开发规范），子仓库目录本身被 `.gitignore` 忽略，各自保留独立的 Git 历史、分支与 CI/Release 流程。
+本仓库通过 [repos.json](repos.json) 和 [scripts/ws.mjs](scripts/ws.mjs) 管理组织下的 19 个独立子仓库（插件、移动端、索引、截图工具链与开发规范），子仓库目录本身被 `.gitignore` 忽略，各自保留独立的 Git 历史、分支与 CI/Release 流程。
 
 ## 目录结构
 
 | 目录 | 说明 | 包含仓库 |
 | :--- | :--- | :--- |
-| `plugins/` | 14 个本地优先的 uTools 插件 | `utools-funcalc`, `utools-funcalendar`, `utools-funchat`, `utools-funcolor`, `utools-fundata`, `utools-fundoc`, `utools-funimage`, `utools-funjson`, `utools-funlink`, `utools-funmeme`, `utools-funotp`, `utools-funqr`, `utools-funtime`, `utools-funvideo` |
+| `plugins/` | 15 个本地优先的 uTools 插件 | `utools-funcalc`, `utools-funcalendar`, `utools-funchat`, `utools-funcolor`, `utools-fundata`, `utools-fundoc`, `utools-funimage`, `utools-funjson`, `utools-funlink`, `utools-funmeme`, `utools-funotp`, `utools-funqr`, `utools-funsecret`, `utools-funtime`, `utools-funvideo` |
 | `apps/` | 移动端伴侣应用 | `utools-mobile`（FunMobile Android：内置 FunOTP + FunLink） |
 | `tools/` | 跨仓库共享工具 | `utools-shots`（4 个 Vue 插件的 CDP 截图脚本生成与预览工具链） |
 | `index/` | 组织插件总索引 | `utools-plugins` |
@@ -35,12 +35,12 @@ node scripts/ws.mjs check
 # 6. 编译/使用机一键拉取最新并构建全部插件（新 clone 会自动初始化子仓库）
 sh scripts/build.sh
 
-# 仅构建单个或指定几个插件（支持短别名 otp/chat/color/data/doc/json/link/meme/time/calc/calendar/image/qr/video、大小写不敏感、空格或逗号分隔；只拉取并校验对应插件）
+# 仅构建单个或指定几个插件（可用 --list 查看别名，支持空格或逗号分隔）
 sh scripts/build.sh otp
 sh scripts/build.sh funchat fundoc
 sh scripts/build.sh --no-pull otp,link
 
-# 编译/使用机推荐：仅增量构建本次有更新或尚未编译的插件（加 --fast 跳过已由 CI 跑过的 lint/单测）
+# 编译/使用机推荐：仅跳过已验证的最新产物（加 --fast 跳过已由 CI 跑过的 lint/单测）
 sh scripts/build.sh --fast --changed
 
 # 仅增量构建（保留完整 lint/类型检查/单测）
@@ -53,6 +53,22 @@ sh scripts/build.sh --reset
 sh scripts/build.sh --list
 sh scripts/build.sh --dry-run
 ```
+
+`--list` 的 `built` 表示工作区干净，提交和产物的 SHA-256 摘要均与最近一次成功构建一致。摘要覆盖整个 `utools/dist/` 和按需生成的 `utools/search-core.cjs`。`unknown` 表示缺少可验证的记录，`stale` 表示提交、工作区或产物有变化，`missing` 表示缺少必要入口。后三种状态都会在 `--changed` 时重新构建。旧缓存只记录提交，升级后需要重建一次。
+
+根仓库 CI 先用 `node --test scripts/*.test.mjs` 在临时仓库检查增量构建和共享文件同步，再按清单检出所有子仓库并运行全量巡检。修改 FunOTP、FunLink 共享逻辑后，在工作区执行 `node scripts/ws.mjs check`，单插件巡检不会检查移动端副本。
+
+## 共享文件维护
+
+每个插件仓库仍可独立构建。下表中相同的文件只需在来源仓库修改一次。
+
+| 来源 | 同步到 |
+| --- | --- |
+| FunColor 的 `build.sh` | FunData、FunJSON、FunMeme、FunTime |
+| FunColor 的 `.github/workflows/release.yml` | 上述四个插件以及 FunCalendar、FunChat、FunDoc、FunOTP、FunQR，按仓库名替换附件名称 |
+| FunOTP 的 `src/lib/backup-crypto.ts` 和 `src/components/BackupPasswordDialog.vue` | FunChat、FunMobile |
+
+先运行 `node scripts/ws.mjs check` 查看差异，再用 `node scripts/ws.mjs sync-shared` 更新这些副本。同步前会检查目标文件的 Git 状态，发现未提交的改动会停止。同步后再次巡检，分别审阅并提交各仓库的变更。截图脚本仍由 `utools-shots` 维护。
 
 ## 常用开发约定
 

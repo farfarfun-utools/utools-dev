@@ -5,6 +5,7 @@
 //   node scripts/ws.mjs init [--jobs N] [repo...]                  Clone missing repos (alias of sync)
 //   node scripts/ws.mjs sync [--pull|--reset] [--jobs N] [repo...] Clone missing repos and optionally update existing ones
 //   node scripts/ws.mjs prune [--dry-run]                          Delete local branches already merged into default branch
+//   node scripts/ws.mjs sync-shared                                Refresh clean copies of shared plugin files
 //   node scripts/ws.mjs check [repo...]                            Audit cross-repo metadata, manifests, shared code, and tools
 
 import fs from 'node:fs';
@@ -327,6 +328,63 @@ function cmdPrune(args) {
   }
 }
 
+function sharedPath(dir, file) {
+  if (!fs.existsSync(path.join(dir, '.git'))) throw new Error(`Missing repo checkout: ${dir}`);
+  const dest = path.join(dir, file);
+  let current = ROOT;
+  for (const part of path.relative(ROOT, dest).split(path.sep)) {
+    current = path.join(current, part);
+    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!stat) break;
+    if (current === dest ? !stat.isFile() || stat.nlink > 1 : !stat.isDirectory()) {
+      throw new Error(`Unexpected file type or link: ${current}`);
+    }
+  }
+  return dest;
+}
+
+function sharedChanges() {
+  const standard = ['data', 'json', 'meme', 'time'];
+  const rules = [
+    ['color', 'build.sh', standard],
+    ['color', '.github/workflows/release.yml', [...standard, 'calendar', 'chat', 'doc', 'otp', 'qr']],
+    ['otp', 'src/lib/backup-crypto.ts', ['chat', 'mobile']],
+    ['otp', 'src/components/BackupPasswordDialog.vue', ['chat', 'mobile']],
+  ];
+  const changes = [];
+  for (const [source, file, targets] of rules) {
+    const name = `utools-fun${source}`;
+    const original = sharedPath(path.join(ROOT, 'plugins', name), file);
+    const template = fs.readFileSync(original, 'utf8');
+    for (const target of targets) {
+      const mobile = target === 'mobile';
+      const repo = mobile ? 'utools-mobile' : `utools-fun${target}`;
+      const dir = path.join(ROOT, mobile ? 'apps' : 'plugins', repo);
+      const rel = file.replace('src/lib/', mobile ? 'src/shared/otp/' : 'src/services/');
+      const dest = sharedPath(dir, rel);
+      const expected = file.endsWith('release.yml') ? template.replaceAll(name, repo) : template;
+      if (!fs.existsSync(dest) || fs.readFileSync(dest, 'utf8') !== expected) {
+        changes.push({ dir, rel, dest, original, expected });
+      }
+    }
+  }
+  return changes;
+}
+
+function syncShared() {
+  const changes = sharedChanges();
+  for (const { dir, rel, dest } of changes) {
+    if (git(dir, ['status', '--porcelain', '--ignored', '--untracked-files=all', '--', rel])) {
+      throw new Error(`Refusing to overwrite ${dest}. Check the target repository first.`);
+    }
+  }
+  for (const { dest, expected } of changes) {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, expected, { mode: dest.endsWith('build.sh') ? 0o755 : 0o644 });
+    console.log(`[updated] ${path.relative(ROOT, dest)}`);
+  }
+}
+
 async function cmdCheck(args = []) {
   const targetQueries = args.filter((a) => !a.startsWith('-'));
   const scoped = targetQueries.length > 0 && !targetQueries.some((q) => q.toLowerCase() === 'all');
@@ -398,6 +456,24 @@ async function cmdCheck(args = []) {
 
   // 3. Check selected plugins
   const plugins = reposToCheck.filter((r) => r.category === 'plugin');
+  if (!scoped) {
+    const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+    const pluginRow = readme.split('\n').find(row => row.includes('`plugins/`')) || '';
+    if (Number(readme.match(/(\d+) 个独立子仓库/)?.[1]) !== manifest.repos.length
+      || Number(pluginRow.match(/(\d+) 个/)?.[1]) !== plugins.length) {
+      fail('README.md: repository or plugin count differs from repos.json');
+    }
+    for (const repo of plugins) {
+      if (!pluginRow.includes(`\`${repo.name}\``)) fail(`README.md does not list ${repo.name}`);
+    }
+    try {
+      for (const { original, dest } of sharedChanges()) {
+        fail(`${path.relative(ROOT, dest)} differs from ${path.relative(ROOT, original)} (see sync-shared)`);
+      }
+    } catch (err) {
+      fail(`Shared file check failed: ${err.message}`);
+    }
+  }
   for (const repo of plugins) {
     const dir = path.join(ROOT, repo.path);
     if (!fs.existsSync(dir)) continue;
@@ -616,10 +692,14 @@ switch (command) {
   case 'prune':
     cmdPrune(rest);
     break;
+  case 'sync-shared':
+    if (rest.length) throw new Error('sync-shared takes no arguments. Use check to preview differences.');
+    syncShared();
+    break;
   case 'check':
     await cmdCheck(rest);
     break;
   default:
-    console.error('Usage: node scripts/ws.mjs <status|init|sync [--pull|--reset] [--jobs N] [repo...]|prune [--dry-run]|check [repo...]>');
+    console.error('Usage: node scripts/ws.mjs <status|init|sync [--pull|--reset] [--jobs N] [repo...]|prune [--dry-run]|sync-shared|check [repo...]>');
     process.exit(2);
 }
