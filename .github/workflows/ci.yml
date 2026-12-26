@@ -14,13 +14,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
 
       - name: Validate manifest and script syntax
         run: |
-          node -e '
+          node <<'JS'
             const fs = require("node:fs");
             const data = JSON.parse(fs.readFileSync("repos.json", "utf8"));
             if (!Array.isArray(data.repos) || data.repos.length === 0) {
@@ -38,8 +40,9 @@ jobs:
               paths.add(r.path);
             }
             console.log(`repos.json valid: ${data.repos.length} entries`);
-          '
+          JS
           node --check scripts/ws.mjs
+          node --check scripts/build-cache.cjs
           sh -n scripts/build.sh
 
       - name: Verify fresh-clone CLI behavior
@@ -50,3 +53,11 @@ jobs:
           sh scripts/build.sh --dry-run otp
           sh scripts/build.sh --changed --dry-run FunOTP,link
           node scripts/ws.mjs status
+
+      - name: Check incremental builds and shared files in disposable repositories
+        run: node --test scripts/*.test.mjs
+
+      - name: Check all registered repositories
+        run: |
+          node scripts/ws.mjs init
+          node scripts/ws.mjs check
